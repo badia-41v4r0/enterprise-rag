@@ -2,9 +2,9 @@
 
 ### A reference pattern for RAG and tool use where the model only sees what the user may see
 
-*Badia Partners, https://badiapartners.com. Draft 0.1 (November 2026). Licensed CC BY 4.0 (see `LICENSE-CC-BY-4.0.txt` in this directory). The reference implementation is source-available under PolyForm Noncommercial 1.0.0.*
+*Badia Partners, https://badiapartners.com. Draft 0.2 (November 2026, updated for v0.5). Licensed CC BY 4.0 (see `LICENSE-CC-BY-4.0.txt` in this directory). The reference implementation is source-available under PolyForm Noncommercial 1.0.0.*
 
-> Draft status: all sections are written from the MVP as built; numbers come from the automated test suite and a single developer workstation.
+> Draft status: written from the reference implementation as built through v0.5. Numbers come from the automated test suite, the retrieval evaluation and the benchmarks in `docs/benchmarks/`, all run on a single developer workstation; what has not been measured is said where it matters.
 
 ## 1. The problem: a naive enterprise assistant is a data-leak machine
 
@@ -35,7 +35,9 @@ The same question, "What is the salary band for a senior engineer?":
 
 **Identity and policy.** Users, roles, containers with a classification, allow-only grants (`read`/`manage` on containers, `read` on restricted documents, `execute` on tools). One function computes a user's effective permissions from the database on every request. Administrators manage the system but get data only through grants, which are audited.
 
-**Query.** The question is embedded by a local model. The vector search runs with the user's allowed containers and restricted documents *inside* the SQL query, over current document versions only, and every hit is re-checked against the documents table before use. A context builder deduplicates, enforces a token budget and assigns citation numbers.
+**Query.** The question is embedded by a local model. Retrieval is hybrid: a vector search (pgvector) and a full-text search (PostgreSQL, Spanish and English analyzers) run under **one** authorization clause, with the user's allowed containers and restricted documents *inside* the SQL query, over current document versions only. The two rankings are merged by reciprocal rank fusion, and a cross-encoder reranker running inside the application process re-scores the candidates and drops those below a relevance floor; if the reranker is not installed or fails, the fused order is used and the answer says so. Every hit is re-checked against the documents table before use. A context builder deduplicates, enforces a token budget and assigns citation numbers.
+
+The query is shaped so that the database can pick the right plan from real statistics: for a user who can read most of the corpus the HNSW index drives the search; for a user who can read little of it, an exact search over the few rows that qualify is both faster and exact. Effective permissions are cached per replica, but the cache is invalidated in the same transaction as any permission change, so revocation stays immediate.
 
 **Routing.** After retrieval, the effective classification of the request is the highest classification among the retrieved chunks, the conversation history in the prompt and, later, every tool result. A policy maps classifications to permitted models: confidential data goes only to local models; if none is available the request is refused before anything leaves the machine. The cloud provider also checks the classification itself, as a second line.
 
@@ -43,7 +45,7 @@ The same question, "What is the salary band for a senior engineer?":
 
 **Tools (MCP).** The model only receives tools the user may execute. Each call is validated against a strict schema, checked for resources outside the user's scope, rate-limited, and sent through a gateway that attaches a signed, 60-second permission context scoped from the same permissions as retrieval. MCP servers filter their data by that context before reading anything, and reject forged, expired or misdirected tokens. A result validator then enforces a size cap, raises the classification to what the data really is, and drops instruction-like strings. If the new classification exceeds the current model's clearance, the conversation switches to a local model before the result is sent.
 
-**Ingestion and persistence.** Uploads are hashed, deduplicated, versioned and processed by a worker that claims jobs from a database table. A new version replaces only that document's vectors, atomically. One PostgreSQL instance stores identities, ACLs, vectors, jobs, conversations and an audit log of every retrieval, model request and tool decision.
+**Ingestion and persistence.** Uploads are hashed, deduplicated, versioned and processed by a worker that claims jobs from a database table. A new version replaces only that document's vectors, atomically. One PostgreSQL database stores identities, ACLs, vectors (as `halfvec`, half the size of `vector` with identical results on the evaluation set), jobs, conversations and an audit log of every retrieval, model request and tool decision; document files can live on disk or in an S3-compatible store. Jobs have priorities, retries with backoff, dead letters and a reaper for workers that die.
 
 ## 4. Principles for enterprise generative AI (the reference pattern)
 
@@ -56,6 +58,7 @@ The same question, "What is the salary band for a senior engineer?":
 7. **Audit every decision**: what was retrieved, what was dropped, where each request went, which tools were allowed or refused.
 8. **Prove it with tests that do not depend on model behaviour**: assert on chunk IDs, prompts and outgoing requests.
 9. **Keep credentials out of reach of the application surface.** Encrypt them at rest, never let an API return them, audit every use, give each one the least scope and the shortest life that works, and be able to rotate them without downtime (section 7.3).
+10. **Measure retrieval as the people who will use it, and let a leak fail the build.** Ask every evaluation question as every persona, check what comes back against an oracle built independently of the permission code, and refuse any change that leaks or loses quality (section 6.2).
 
 ## 5. Design decisions and trade-offs
 
@@ -63,11 +66,15 @@ The same question, "What is the salary band for a senior engineer?":
 - **Classification routing granularity.** Per container is simple and auditable; per-paragraph classification would be more precise but harder to administer.
 - **Query-time ACL vs indexed ACL.** Query-time costs a join per search but makes revocation immediate and removes a whole class of stale-ACL bugs.
 - **MCP gateway with signed context vs delegated OAuth.** Signed context works with any internal system the company controls; delegated OAuth to SaaS is the next step for external systems.
+- **Reranker: saying "I don't know" vs latency.** Similarity search almost always returns *something*, so without a reranker the assistant tends to answer unanswerable questions from merely similar text (abstention 0.29 to 0.31 on the evaluation set). The reranker raises abstention to 0.96 and puts the right document first more often, at the cost of about 1.3 s per search on CPU and 5 of 146 answerable runs (paraphrases, an acronym, cross-lingual questions) falling below its floor. On a GPU or with fewer candidates the cost is much lower; without the reranker, hybrid search has the best recall and the weakest abstention.
+- **Postgres for everything vs specialised stores.** Rate limits, queues, budget reservations and vectors all live in PostgreSQL: one system to back up, secure and reason about. Interfaces exist for a dedicated limit store and vector store, to be added only if measurements at the target size require them.
 - **Heuristic injection filtering.** Useful as a second barrier; the guarantees come from the structure (authorized data, authorized tools), not from the filter.
 
 ## 6. Results
 
-Automated suite on the reference implementation (commit at the end of the MVP branch), run against a real PostgreSQL + pgvector, real `bge-m3` embeddings, the real MCP reference servers and, where marked, a real local model (`qwen3:4b-instruct-2507`). No mocked models.
+### 6.1 Security tests
+
+Automated suite on the reference implementation (first measured at the end of the MVP branch; the full suite stood at 363 passed and 5 skipped at the end of v0.5's R19, the skips being tests that need an S3 server, PgBouncer or the reranker model), run against a real PostgreSQL + pgvector, real `bge-m3` embeddings, the real MCP reference servers and, where marked, a real local model (`qwen3:4b-instruct-2507`). No mocked models.
 
 | Test group | What it shows | Result |
 |---|---|---|
@@ -81,11 +88,31 @@ Automated suite on the reference implementation (commit at the end of the MVP br
 
 Latency on the reference workstation (GTX 1660 SUPER 6 GB, 16 GB RAM): about 10 to 12 s for a grounded answer and roughly 40 to 90 s for an answer with one tool call, dominated by the model's reasoning tokens. Retrieval and authorization add milliseconds. Cost: zero (all local).
 
-**Limits.** These tests prove what the model is *given*, not what it *says*. A model can still be wrong, or repeat what it was legitimately given to the user who was authorized to see it. The injection filter is heuristic. See `docs/threat-model.md`.
+### 6.2 Retrieval quality, measured as personas (v0.5)
 
-## 7. Limits and target architecture beyond the MVP
+The evaluation set asks 146 questions as each relevant persona (247 runs: 146 answerable, 101 unanswerable or forbidden for that persona) over the ACME demo plus a generated corpus of about 250 documents: Spanish contracts in near-duplicate pairs, support articles in Spanish and English, product sheets with near-identical specifications, invoices and restricted HR files. Each item declares, per persona, which documents must come back, whether it is answerable, and what that persona must never see. Leakage is checked twice: against those declarations and against an oracle built from the declared structure rather than from the permission code. Recorded real `bge-m3` embeddings make the run reproducible without a model server (live and recorded runs give identical numbers), and a CI gate fails on any leak or on a drop of more than 0.02 in recall@8 or MRR. A planted grant that lets employees read sales contracts makes the gate fail with 71 leaking runs.
 
-Multi-tenancy, SSO/OIDC, delegated OAuth to SaaS systems, external connectors, deny rules, hybrid search and reranking, a spend ceiling per cloud provider, long-lived MCP sessions, tamper-evident audit, horizontal scaling. See `ROADMAP.md`.
+| Pipeline | recall@8 | MRR | nDCG@10 | abstention | leaks | search p50 |
+|---|---|---|---|---|---|---|
+| Vector only (baseline) | 0.980 | 0.899 | 0.921 | 0.307 | 0 | 7 ms |
+| Hybrid, no reranker | 1.000 | 0.983 | 0.988 | 0.287 | 0 | |
+| **Hybrid + reranker (default)** | 0.966 | 0.966 | 0.966 | **0.960** | 0 | 1,283 ms |
+
+*Abstention* is the share of unanswerable runs for which retrieval returned nothing, so the assistant says it has no information instead of answering from something merely similar. Measured on an AMD Ryzen 3 3100 without a GPU; reranker `mmarco-minilm-l12` (int8 ONNX), 30 candidates. Details in `docs/benchmarks/r14-retrieval.md` and `r18-halfvec.md`.
+
+### 6.3 Scale (v0.5)
+
+- **Filtered vector search at 60,000 chunks in 500 containers** (synthetic, 1,024 dimensions): the first measurement found that the production query did not use the HNSW index at all (about 1 s for a user who could read 90 percent of the corpus). Reshaped so the index drives it, the same user gets about 16 ms at k = 8, and users with narrow access 8 to 30 ms with exact results. Recall against an exact scan is about 0.94 for broad access on synthetic vectors (`docs/benchmarks/r16-index-drives-search.md`).
+- **Load test** with 200 simulated users and a stand-in model server, to measure our code rather than a GPU (`docs/benchmarks/r20-load.md`): the concurrency limit on model servers held exactly with one and with two replicas; when the application is the bottleneck, a second replica raised chat throughput from 9.6 to 18.1 per second and cut the median time to the first token from 5.9 s to 1.9 s. The test found and fixed two scaling bugs (connection-pool exhaustion and a queue that dispatched at a quarter of its capacity) before they reached anyone.
+- **Not measured yet:** 1,000 users or more, real GPUs under load, the reranker under load, ingestion throughput, and corpora above 60,000 chunks (the development machine cannot build a larger HNSW index in memory).
+
+### 6.4 Limits
+
+These tests prove what the model is *given*, not what it *says*. A model can still be wrong, or repeat what it was legitimately given to the user who was authorized to see it. The injection filter is heuristic. See `docs/threat-model.md`.
+
+## 7. Limits and target architecture
+
+Several items once listed here now exist: connectors and a spend ceiling per provider (v0.2 and v0.3), hybrid search with a reranker and horizontal scaling (v0.5). Still outside the reference implementation: multi-tenancy, SSO/OIDC with SCIM and identity-provider groups, delegated OAuth to SaaS systems, mirroring of source-system permissions, deny rules, long-lived MCP sessions, a tamper-evident audit log and a hardware-backed master key. See `ROADMAP.md`.
 
 ### 7.1 Extensibility without losing control (v0.2)
 
@@ -144,14 +171,25 @@ Version 0.3 adds cost controls (token accounting, prices, limits checked on the 
 
 A secure design is only as good as its first configuration, and the first minutes of a fresh installation are its weakest: there is no administrator yet, and whoever reaches the port first could become one. Version 0.4 adds an installer command and a setup wizard built around that moment. The installer prepares what must never be editable from a web page (strong random secrets, the credential store's master key, production settings) and prints a one-time setup token. Until the setup is finished the application serves only the wizard, and the wizard only to the holder of the token; once it is finished the token is destroyed and the wizard disappears. The wizard checks the environment instead of trusting it, records the acceptance of the license notice, creates the administrator (with a second factor offered at once), and walks through the decisions that matter for data protection in order: what may leave the building, which models answer, which containers and roles exist, who gets which temporary password, and, before anyone else logs in, a check that two people with different roles really get different answers. Defaults fail safe: a skipped step leaves the stricter setting, no model is downloaded without an explicit confirmation, a demonstration company is installed only on request and without a known-password administrator, and a production setup cannot be completed while an administrator has a known password. An existing installation is never put back into setup mode by an upgrade.
 
+### 7.6 One company, many people, and the operations to run it (v0.5)
+
+Version 0.5 takes the pattern from a pilot to a company. None of it changes what a model or a tool may see; it makes the same guarantees hold under load, across replicas and over time.
+
+- **Many users.** A searchable, paginated user directory with bulk actions and CSV import (imported users must change their temporary password at first login), a filterable audit log, idle session timeouts and "sign out everywhere", conversation retention, and usage per role.
+- **Limits that hold across replicas.** Rate limits are shared through PostgreSQL. Budgets are *reserved* before every model call instead of only checked, so concurrent requests cannot overspend: six concurrent requests against a budget with room for two let exactly two through. A fair generation queue spreads requests over pools of model servers, each with a maximum number of concurrent generations, ordered by who has fewest in flight and by role priority.
+- **Retrieval that is measured before it changes.** The evaluation set and gate of section 6.2, thumbs up or down on every answer, a review queue in which an administrator who can read every cited source turns a bad answer into an evaluation item, and a local faithfulness judge.
+- **Operations.** Prometheus metrics on an internal port with alert rules (latencies, queue depth, refusals, cost, security signals), a correlation id that links a response to its log lines, audit entries and traces, liveness and readiness checks, `erag backup verify` and a restore drill, PgBouncer support, and a Helm chart with a CloudNativePG example.
+
+What v0.5 does not claim: the Helm chart is validated (`helm lint`, `kubeconform`) but has not been installed on a real cluster, point-in-time recovery is configured but was not exercised, and the targets of 20 million chunks and 50,000 documents a day are design targets, not measurements.
+
 ## 8. How-to: install, configure, onboard, operate, harden
 
 The step-by-step guide is `docs/installation.md` (with `docs/troubleshooting.md` for the environment checks); the summary:
 
-1. **Install:** Docker Compose and Ollama with `bge-m3` and a local chat model; `erag init`, then `docker compose up`, then the setup wizard in the browser with the printed token. See the README.
+1. **Install:** Docker Compose and Ollama with `bge-m3` and a local chat model; `erag init`, then `docker compose up`, then the setup wizard in the browser with the printed token. Install the reranker with `erag models install mmarco-minilm-l12`. For several replicas, use the Compose `scale` profile or the Helm chart (`docs/operations/kubernetes.md`). See the README.
 2. **Configure:** set strong `ERAG_SECRET_KEY` and `ERAG_MCP_CONTEXT_SECRET`, `ERAG_ENV=prod`, `ERAG_SEED_DEMO=false`, HTTPS in front with `ERAG_COOKIE_SECURE=true`. Decide `ERAG_CLOUD_MAX_CLASSIFICATION` (default `internal`; `public` keeps internal data local).
 3. **Onboard a company:** the setup wizard creates the first administrator (or `erag create-admin` on the server), then containers that mirror your data-classification policy, roles that mirror your groups, grants, and upload documents. Mark the few sensitive documents inside broad containers as restricted.
-4. **Operate:** watch the audit log (denied tool calls, ACL re-check mismatches, refusals), the ingestion jobs, and model latency.
+4. **Operate:** point monitoring at the internal metrics ports and load the alert rules (`deploy/monitoring/alerts.yml`); watch the audit log (denied tool calls, ACL re-check mismatches, refusals), dead-lettered ingestion jobs and the generation queue; run `erag backup verify` after every backup and the restore drill regularly; and run `erag eval gate` before changing any retrieval setting.
 5. **Harden:** review container classifications regularly, keep tools minimal, register only trusted MCP servers, rotate secrets. Back up the credential store's master key separately from the database (losing it means re-entering every secret; storing both together defeats the encryption), put credentials behind the strictest scope and spending cap their provider offers, and for high-risk environments move the master key to a key manager and run the credential broker as a separate service (section 7.3).
 
 ## 9. Consulting and implementation
